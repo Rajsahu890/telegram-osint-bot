@@ -12,6 +12,7 @@ import asyncio
 import html
 import json
 import logging
+import io
 import os
 import random
 import sqlite3
@@ -87,13 +88,74 @@ CARTOON_BET_ROOMS: Dict[str, Dict[str, Any]] = {}
 PENDING_CUSTOM_BET: Dict[int, Dict[str, Any]] = {}
 
 CARTOON_ITEMS: List[Dict[str, Any]] = [
-    {"id": "car", "emoji": "🏎️", "name": "Turbo Sports Car", "bonus_pct": 10, "img": "assets/cartoon_items/car.jpg"},
-    {"id": "bike", "emoji": "🏍️", "name": "Neon Superbike", "bonus_pct": 10, "img": "assets/cartoon_items/bike.jpg"},
-    {"id": "house", "emoji": "🏠", "name": "Luxury Dream Villa", "bonus_pct": 15, "img": "assets/cartoon_items/house.jpg"},
-    {"id": "watch", "emoji": "⌚", "name": "Diamond Gold Watch", "bonus_pct": 12, "img": "assets/cartoon_items/watch.jpg"},
-    {"id": "jet", "emoji": "✈️", "name": "Golden Private Jet", "bonus_pct": 15, "img": "assets/cartoon_items/jet.jpg"},
-    {"id": "crown", "emoji": "👑", "name": "Royal Ruby Crown", "bonus_pct": 20, "img": "assets/cartoon_items/crown.jpg"},
+    # Vehicles
+    {"id": "car", "emoji": "🏎️", "name": "Turbo Sports Car", "bonus_pct": 10, "img": "assets/cartoon_items/car.jpg", "prompt": "glossy red racing sports car with neon rims"},
+    {"id": "bike", "emoji": "🏍️", "name": "Neon Superbike", "bonus_pct": 10, "img": "assets/cartoon_items/bike.jpg", "prompt": "neon blue and orange racing superbike motorcycle"},
+    {"id": "jet", "emoji": "✈️", "name": "Golden Private Jet", "bonus_pct": 15, "img": "assets/cartoon_items/jet.jpg", "prompt": "sleek white and gold luxury private jet airplane"},
+    {"id": "heli", "emoji": "🚁", "name": "Cyber Helicopter", "bonus_pct": 14, "img": "assets/cartoon_items/jet.jpg", "prompt": "futuristic neon red and gold luxury helicopter"},
+    {"id": "yacht", "emoji": "🛥️", "name": "Mega Luxury Yacht", "bonus_pct": 18, "img": "assets/cartoon_items/house.jpg", "prompt": "giant luxury mega yacht on sparkling blue ocean"},
+    {"id": "monster", "emoji": "🚜", "name": "Monster Truck", "bonus_pct": 12, "img": "assets/cartoon_items/car.jpg", "prompt": "giant fiery orange monster truck with huge tires"},
+    {"id": "rocket", "emoji": "🚀", "name": "Space Rocket", "bonus_pct": 16, "img": "assets/cartoon_items/jet.jpg", "prompt": "shiny red and silver cartoon space rocket blasting off"},
+    {"id": "ufo", "emoji": "🛸", "name": "Alien UFO Saucer", "bonus_pct": 20, "img": "assets/cartoon_items/jet.jpg", "prompt": "glowing neon green and purple cartoon alien UFO spaceship"},
+    {"id": "train", "emoji": "🚂", "name": "Golden Express Train", "bonus_pct": 14, "img": "assets/cartoon_items/car.jpg", "prompt": "royal golden steam express locomotive train"},
+    {"id": "hover", "emoji": "🛹", "name": "Cyber Hoverboard", "bonus_pct": 12, "img": "assets/cartoon_items/bike.jpg", "prompt": "glowing neon cyberpunk hoverboard floating with sparks"},
+    # Real Estate & Luxury
+    {"id": "house", "emoji": "🏠", "name": "Luxury Dream Villa", "bonus_pct": 15, "img": "assets/cartoon_items/house.jpg", "prompt": "cozy luxury dream villa mansion with swimming pool and palm trees"},
+    {"id": "castle", "emoji": "🏰", "name": "Royal Diamond Castle", "bonus_pct": 22, "img": "assets/cartoon_items/house.jpg", "prompt": "majestic royal fairy tale golden castle with crystal towers"},
+    {"id": "island", "emoji": "🏝️", "name": "Private Tropical Island", "bonus_pct": 20, "img": "assets/cartoon_items/house.jpg", "prompt": "private tropical paradise island with villa and treasure chest"},
+    {"id": "watch", "emoji": "⌚", "name": "Diamond Gold Watch", "bonus_pct": 12, "img": "assets/cartoon_items/watch.jpg", "prompt": "luxury golden wristwatch studded with sparkling diamonds"},
+    {"id": "crown", "emoji": "👑", "name": "Royal Ruby Crown", "bonus_pct": 20, "img": "assets/cartoon_items/crown.jpg", "prompt": "royal gold crown studded with red rubies and blue diamonds"},
+    {"id": "ring", "emoji": "💍", "name": "Giant Diamond Ring", "bonus_pct": 18, "img": "assets/cartoon_items/crown.jpg", "prompt": "huge sparkling blue diamond gold ring in velvet box"},
+    {"id": "briefcase", "emoji": "💼", "name": "Golden Cash Briefcase", "bonus_pct": 15, "img": "assets/cartoon_items/watch.jpg", "prompt": "open golden briefcase overflowing with cash and gold bars"},
+    {"id": "gem", "emoji": "💎", "name": "Neon Crystal Gem", "bonus_pct": 18, "img": "assets/cartoon_items/crown.jpg", "prompt": "giant glowing cyan and magenta magical diamond crystal"},
+    {"id": "trophy", "emoji": "🏆", "name": "World Champion Trophy", "bonus_pct": 16, "img": "assets/cartoon_items/crown.jpg", "prompt": "giant shining golden world champion trophy cup with stars"},
+    # Tech & Gaming
+    {"id": "phone", "emoji": "📱", "name": "Golden Smartphone", "bonus_pct": 10, "img": "assets/cartoon_items/watch.jpg", "prompt": "luxury 24k gold smartphone with holographic screen"},
+    {"id": "console", "emoji": "🎮", "name": "Neon Gaming Console", "bonus_pct": 12, "img": "assets/cartoon_items/watch.jpg", "prompt": "futuristic RGB neon gaming controller and console"},
+    {"id": "pc", "emoji": "💻", "name": "Cyber Gaming PC", "bonus_pct": 14, "img": "assets/cartoon_items/watch.jpg", "prompt": "glowing RGB cyber gaming PC setup with neon monitors"},
+    {"id": "robot", "emoji": "🤖", "name": "Battle Mecha Robot", "bonus_pct": 16, "img": "assets/cartoon_items/bike.jpg", "prompt": "cool cute armored red and gold battle mecha robot"},
+    {"id": "headphones", "emoji": "🎧", "name": "Gold DJ Headphones", "bonus_pct": 10, "img": "assets/cartoon_items/watch.jpg", "prompt": "glossy gold and neon cyan DJ headphones with music notes"},
+    {"id": "vr", "emoji": "🕶️", "name": "Cyber VR Headset", "bonus_pct": 12, "img": "assets/cartoon_items/bike.jpg", "prompt": "futuristic glowing purple and gold VR headset visor"},
+    # Pets & Fantasy
+    {"id": "lion", "emoji": "🦁", "name": "Golden Lion Cub", "bonus_pct": 15, "img": "assets/cartoon_items/crown.jpg", "prompt": "cute royal golden lion cub wearing a tiny crown"},
+    {"id": "dragon", "emoji": "🐉", "name": "Mini Fire Dragon", "bonus_pct": 22, "img": "assets/cartoon_items/crown.jpg", "prompt": "cute fiery red and gold baby dragon breathing sparkles"},
+    {"id": "unicorn", "emoji": "🦄", "name": "Rainbow Unicorn", "bonus_pct": 18, "img": "assets/cartoon_items/crown.jpg", "prompt": "magical white cartoon unicorn with rainbow mane and golden horn"},
+    {"id": "trex", "emoji": "🦖", "name": "Cartoon T-Rex", "bonus_pct": 15, "img": "assets/cartoon_items/car.jpg", "prompt": "cool green cartoon T-Rex dinosaur wearing sunglasses"},
+    {"id": "panda", "emoji": "🐼", "name": "Kung Fu Panda", "bonus_pct": 14, "img": "assets/cartoon_items/house.jpg", "prompt": "cute martial arts panda wearing red headband with gold coins"},
+    {"id": "eagle", "emoji": "🦅", "name": "Golden Falcon", "bonus_pct": 16, "img": "assets/cartoon_items/jet.jpg", "prompt": "majestic golden armored falcon eagle with glowing wings"},
+    # Fun, Food & Wildcards
+    {"id": "pizza", "emoji": "🍕", "name": "Giant Golden Pizza", "bonus_pct": 10, "img": "assets/cartoon_items/house.jpg", "prompt": "delicious giant cheesy pepperoni cartoon pizza slice glowing"},
+    {"id": "burger", "emoji": "🍔", "name": "Mega King Burger", "bonus_pct": 10, "img": "assets/cartoon_items/house.jpg", "prompt": "towering deluxe cartoon cheeseburger with a tiny gold crown"},
+    {"id": "cake", "emoji": "🎂", "name": "Royal Party Cake", "bonus_pct": 12, "img": "assets/cartoon_items/crown.jpg", "prompt": "colorful 3 tier royal celebration cake with sparkling candles"},
+    {"id": "guitar", "emoji": "🎸", "name": "Electric Rock Guitar", "bonus_pct": 14, "img": "assets/cartoon_items/bike.jpg", "prompt": "flaming neon red and gold electric rock guitar with lightning"},
+    {"id": "football", "emoji": "⚽", "name": "Golden World Ball", "bonus_pct": 15, "img": "assets/cartoon_items/car.jpg", "prompt": "glowing golden soccer football on fire inside neon stadium"},
 ]
+
+
+def _fetch_ai_cartoon_image_bytes(item_prompt: str) -> Optional[bytes]:
+    """Generate a brand-new unique 2D cartoon illustration via free keyless Pollinations Image API."""
+    full_prompt = (
+        f"vibrant 2d cartoon style {item_prompt}, playful mobile game icon art, "
+        f"bold clean outlines, glowing arcade spotlight background, gold coins sparkling around, centered, no text"
+    )
+    seed = random.randint(1, 999999)
+    url = (
+        "https://image.pollinations.ai/prompt/"
+        + urllib.parse.quote(full_prompt)
+        + f"?width=768&height=576&nologo=true&seed={seed}"
+    )
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ArcadeVaultBot/6.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            data = resp.read()
+            if data and len(data) > 5000 and (data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG")):
+                return data
+    except Exception as exc:
+        logger.debug("AI cartoon image API fallback triggered: %s", exc)
+    return None
 
 
 
@@ -4317,6 +4379,40 @@ async def _sync_cbet_room_messages(bot: Any, room: Dict[str, Any], caption: Opti
         await safe_edit_caption(bot, cid, mid, cap, reply_markup=kb)
 
 
+async def _send_cbet_photo_card(
+    bot: Any,
+    chat_id: int,
+    room: Dict[str, Any],
+    cap: str,
+    kb: InlineKeyboardMarkup,
+) -> Any:
+    img_bytes: Optional[bytes] = room.get("img_bytes")
+    if img_bytes:
+        return await bot.send_photo(
+            chat_id=chat_id,
+            photo=io.BytesIO(img_bytes),
+            caption=cap,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+    img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), room["item"]["img"])
+    if os.path.exists(img_path):
+        with open(img_path, "rb") as ph:
+            return await bot.send_photo(
+                chat_id=chat_id,
+                photo=ph,
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=cap,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
 async def start_cartoon_bet(
     target_msg: Any,
     bot: Any,
@@ -4332,12 +4428,25 @@ async def start_cartoon_bet(
     while room_id in CARTOON_BET_ROOMS:
         room_id = f"CB{random.randint(1000, 9999)}"
 
+    loading_msg = None
+    try:
+        loading_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=f"🎨 <b>Generating fresh AI cartoon art for {item['emoji']} {item['name']}...</b>",
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        pass
+
+    ai_bytes = await asyncio.to_thread(_fetch_ai_cartoon_image_bytes, item["prompt"])
+
     room: Dict[str, Any] = {
         "id": room_id,
         "host": user_id,
         "host_name": user_name,
         "origin_chat": chat_id,
         "item": item,
+        "img_bytes": ai_bytes,
         "players": {},
         "messages": {},
         "bot_username": bot_username,
@@ -4347,29 +4456,19 @@ async def start_cartoon_bet(
 
     cap = _cbet_caption(room)
     kb = _cbet_keyboard(room_id, bot_username, 0)
-    img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), item["img"])
 
     try:
-        if os.path.exists(img_path):
-            with open(img_path, "rb") as ph:
-                sent = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=ph,
-                    caption=cap,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
-                )
-        else:
-            sent = await bot.send_message(
-                chat_id=chat_id,
-                text=cap,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-            )
+        sent = await _send_cbet_photo_card(bot, chat_id, room, cap, kb)
         room["messages"][chat_id] = sent.message_id
     except TelegramError as exc:
         CARTOON_BET_ROOMS.pop(room_id, None)
         logger.warning("start_cartoon_bet failed: %s", exc)
+    finally:
+        if loading_msg:
+            try:
+                await loading_msg.delete()
+            except TelegramError:
+                pass
 
 
 async def open_cartoon_bet_room_for_user(
@@ -4387,27 +4486,10 @@ async def open_cartoon_bet_room_for_user(
         )
         return
     chat_id = target_msg.chat_id
-    item = room["item"]
     cap = _cbet_caption(room)
     kb = _cbet_keyboard(room_id, room["bot_username"], len(room["players"]))
-    img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), item["img"])
     try:
-        if os.path.exists(img_path):
-            with open(img_path, "rb") as ph:
-                sent = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=ph,
-                    caption=cap,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
-                )
-        else:
-            sent = await bot.send_message(
-                chat_id=chat_id,
-                text=cap,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-            )
+        sent = await _send_cbet_photo_card(bot, chat_id, room, cap, kb)
         room["messages"][chat_id] = sent.message_id
     except TelegramError as exc:
         logger.warning("open_cartoon_bet_room_for_user failed: %s", exc)
