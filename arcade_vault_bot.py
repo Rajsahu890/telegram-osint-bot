@@ -82,6 +82,18 @@ AVIATOR_SESSIONS: Dict[int, Dict[str, Any]] = {}
 POT_SESSIONS: Dict[int, Dict[str, Any]] = {}
 GDICE_SESSIONS: Dict[int, Dict[str, Any]] = {}
 RACE_SESSIONS: Dict[int, Dict[str, Any]] = {}
+CHAT_LOCKS: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+CARTOON_BET_ROOMS: Dict[str, Dict[str, Any]] = {}
+PENDING_CUSTOM_BET: Dict[int, Dict[str, Any]] = {}
+
+CARTOON_ITEMS: List[Dict[str, Any]] = [
+    {"id": "car", "emoji": "🏎️", "name": "Turbo Sports Car", "bonus_pct": 10, "img": "assets/cartoon_items/car.jpg"},
+    {"id": "bike", "emoji": "🏍️", "name": "Neon Superbike", "bonus_pct": 10, "img": "assets/cartoon_items/bike.jpg"},
+    {"id": "house", "emoji": "🏠", "name": "Luxury Dream Villa", "bonus_pct": 15, "img": "assets/cartoon_items/house.jpg"},
+    {"id": "watch", "emoji": "⌚", "name": "Diamond Gold Watch", "bonus_pct": 12, "img": "assets/cartoon_items/watch.jpg"},
+    {"id": "jet", "emoji": "✈️", "name": "Golden Private Jet", "bonus_pct": 15, "img": "assets/cartoon_items/jet.jpg"},
+    {"id": "crown", "emoji": "👑", "name": "Royal Ruby Crown", "bonus_pct": 20, "img": "assets/cartoon_items/crown.jpg"},
+]
 
 
 
@@ -1189,6 +1201,17 @@ async def safe_edit_text(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     parse_mode: str = ParseMode.HTML,
 ) -> None:
+    if getattr(message, "photo", None):
+        try:
+            await message.reply_text(
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
+            )
+        except TelegramError as exc:
+            logger.debug("safe_edit_text photo fallback error: %s", exc)
+        return
     try:
         await message.edit_text(
             text=text,
@@ -1208,10 +1231,53 @@ async def safe_edit_text(
         except TelegramError:
             pass
     except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
+        low = str(exc).lower()
+        if "there is no text in the message" in low:
+            try:
+                await message.reply_text(
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+            except TelegramError:
+                pass
+        elif "message is not modified" not in low:
             logger.debug("safe_edit_text BadRequest: %s", exc)
     except TelegramError as exc:
         logger.debug("safe_edit_text error: %s", exc)
+
+
+async def safe_edit_caption(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: str = ParseMode.HTML,
+) -> None:
+    try:
+        await bot.edit_message_caption(
+            chat_id=chat_id,
+            message_id=message_id,
+            caption=caption,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode,
+        )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=caption,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                )
+            except TelegramError:
+                pass
+    except TelegramError:
+        pass
 
 
 def format_duration(seconds: int) -> str:
@@ -1280,6 +1346,9 @@ def post_game_keyboard(game_key: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("💰 Change Bet", callback_data="menu:bet"),
             ],
             [
+                InlineKeyboardButton("✏️ Type Custom Bet Amount", callback_data="bet:custom"),
+            ],
+            [
                 InlineKeyboardButton("⬅️ Back to Arcade", callback_data="menu:games"),
                 InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
             ],
@@ -1339,6 +1408,9 @@ def build_main_menu_keyboard(bot_username: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📢 Add to Channel", url=f"https://t.me/{uname}?startchannel=true"),
             ],
             [
+                InlineKeyboardButton("🎪 Cartoon Item Bet (2+ Players)", callback_data="game:itembet"),
+            ],
+            [
                 InlineKeyboardButton("🎮 112 Games (7 Categories)", callback_data="menu:games"),
                 InlineKeyboardButton("💰 Set Bet / Max", callback_data="menu:bet"),
             ],
@@ -1375,7 +1447,10 @@ def build_games_keyboard(user_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("✊ RPS", callback_data="game:rps"),
             ],
             [
+                InlineKeyboardButton("🎪 Cartoon Item Bet (2+)", callback_data="game:itembet"),
                 InlineKeyboardButton("✈️ Live Aviator", callback_data="game:aviator"),
+            ],
+            [
                 InlineKeyboardButton("🎉 Group Party Games", callback_data="menu:party"),
             ],
             [
@@ -1562,6 +1637,18 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_row, is_new = DB.upsert_user(
         uid, update.effective_user.username, update.effective_user.full_name
     )
+
+    # Handle Cartoon Item Bet invite deep link: /start cbet_<room_id>
+    if context.args and context.args[0].startswith("cbet_"):
+        room_code = context.args[0][5:].strip().upper()
+        await open_cartoon_bet_room_for_user(
+            update.effective_message,
+            context.bot,
+            room_code,
+            uid,
+            update.effective_user.first_name,
+        )
+        return
 
     # Handle referral deep link: /start ref_<referrer_id>
     ref_banner = ""
@@ -3710,6 +3797,44 @@ async def active_text_game_handler(
         return
 
     chat_id = update.effective_chat.id
+
+    # Handle pending custom bet input (for Cartoon Item Bet or /bet custom)
+    pending_bet = PENDING_CUSTOM_BET.get(user_id)
+    if pending_bet and pending_bet.get("chat_id") == chat_id:
+        clean_num = text.replace(",", "").strip().lower()
+        if clean_num in ("cancel", "stop", "exit"):
+            PENDING_CUSTOM_BET.pop(user_id, None)
+            await update.effective_message.reply_text("❌ Custom bet cancelled.")
+            return
+        if clean_num.isdigit():
+            amount = int(clean_num)
+            PENDING_CUSTOM_BET.pop(user_id, None)
+            mode = pending_bet.get("mode")
+            if mode == "global_bet":
+                if amount < MIN_WAGER:
+                    await update.effective_message.reply_text(f"❌ Minimum bet is <code>{MIN_WAGER}</code> 🪙.", parse_mode=ParseMode.HTML)
+                    return
+                DB.set_user_bet(user_id, str(amount))
+                wager, bal, label = DB.get_effective_wager(user_id)
+                await update.effective_message.reply_text(
+                    f"✅ Custom bet set to <code>{wager:,}</code> 🪙! (Wallet: <code>{bal:,}</code> 🪙)",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_bet_keyboard(user_id),
+                )
+                return
+            if mode == "cbet_room":
+                room_id = pending_bet.get("room_id", "")
+                await place_cartoon_bet_amount(
+                    update.effective_message,
+                    context.bot,
+                    room_id,
+                    user_id,
+                    update.effective_user.first_name,
+                    amount,
+                    is_reply_msg=True,
+                )
+                return
+
     active = DB.get_active_game(chat_id, user_id)
     if not active:
         return
@@ -3810,6 +3935,9 @@ async def custom_command_handler(
 def build_party_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [
+                InlineKeyboardButton("🎪 Cartoon Item Bet (2+ Players)", callback_data="game:itembet"),
+            ],
             [
                 InlineKeyboardButton("✈️ Live Aviator (Group/Solo)", callback_data="game:aviator"),
             ],
@@ -4107,6 +4235,261 @@ async def aviator_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+# --- MULTIPLAYER CARTOON ITEM BETTING (/itembet) ---
+
+def _cbet_caption(room: Dict[str, Any]) -> str:
+    item = room["item"]
+    players = room["players"]
+    total_pot = sum(int(p["wager"]) for p in players.values())
+    bonus = int(total_pot * (int(item["bonus_pct"]) / 100.0))
+    grand_prize = total_pot + bonus
+    if players:
+        p_lines = []
+        for uid, p in sorted(players.items(), key=lambda kv: kv[1]["wager"], reverse=True):
+            w = int(p["wager"])
+            pct = (w / total_pot * 100.0) if total_pot > 0 else 0.0
+            crown_tag = " 👑" if uid == room["host"] else ""
+            p_lines.append(
+                f"• <b>{html.escape(p['name'])}</b>{crown_tag} — <code>{w:,}</code> 🪙 (<i>{pct:.1f}%</i>)"
+            )
+        players_block = "\n".join(p_lines)
+    else:
+        players_block = "<i>No bets placed yet — tap a button below to bet!</i>"
+
+    status_line = (
+        f"✅ <b>{len(players)} Players Ready!</b> Tap <b>🎰 Draw Winner</b> to spin!"
+        if len(players) >= 2
+        else f"⏳ <b>Need 2+ Players!</b> ({len(players)}/2) — Tap <b>📨 Invite Friends</b>!"
+    )
+    return (
+        f"{TypographyEngine.header('CARTOON ITEM BETTING', item['emoji'], 'double')}\n"
+        f"🎁 <b>Item:</b> {item['emoji']} <b>{item['name']}</b> (<code>+{item['bonus_pct']}%</code> Bonus)\n"
+        f"🏷️ <b>Room:</b> <code>{room['id']}</code>  |  💰 <b>Pot:</b> <code>{total_pot:,}</code> 🪙\n"
+        f"🏆 <b>Total Prize:</b> <code>{grand_prize:,}</code> 🪙\n\n"
+        f"👥 <b>Bettors ({len(players)}):</b>\n{players_block}\n\n"
+        f"{status_line}\n"
+        f"<i>Bet from your wallet balance or tap ✏️ Custom Bet!</i>"
+    )
+
+
+def _cbet_keyboard(room_id: str, bot_username: str, player_count: int) -> InlineKeyboardMarkup:
+    uname = bot_username.lstrip("@")
+    invite_link = f"https://t.me/{uname}?start=cbet_{room_id}"
+    share_url = (
+        "https://t.me/share/url?"
+        + urllib.parse.urlencode(
+            {
+                "url": invite_link,
+                "text": f"🎪 Join my Cartoon Item Betting Room ({room_id}) on Arcade Vault Pro! Bet coins & win the whole pot!",
+            }
+        )
+    )
+    draw_label = f"🎰 Draw Winner ({player_count}P)" if player_count >= 2 else "🔒 Draw (Need 2+ Players)"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🪙 50", callback_data=f"cbet:{room_id}:bet:50"),
+                InlineKeyboardButton("🪙 100", callback_data=f"cbet:{room_id}:bet:100"),
+                InlineKeyboardButton("🪙 500", callback_data=f"cbet:{room_id}:bet:500"),
+                InlineKeyboardButton("🪙 1K", callback_data=f"cbet:{room_id}:bet:1000"),
+            ],
+            [
+                InlineKeyboardButton("½ Half Wallet", callback_data=f"cbet:{room_id}:bet:half"),
+                InlineKeyboardButton("🔥 MAX Wallet", callback_data=f"cbet:{room_id}:bet:max"),
+                InlineKeyboardButton("✏️ Custom Bet", callback_data=f"cbet:{room_id}:custom"),
+            ],
+            [
+                InlineKeyboardButton("📨 Invite Friends", url=share_url),
+                InlineKeyboardButton(draw_label, callback_data=f"cbet:{room_id}:draw"),
+            ],
+            [
+                InlineKeyboardButton("❌ Cancel & Refund", callback_data=f"cbet:{room_id}:cancel"),
+                InlineKeyboardButton("🏠 Home", callback_data="menu:home"),
+            ],
+        ]
+    )
+
+
+async def _sync_cbet_room_messages(bot: Any, room: Dict[str, Any], caption: Optional[str] = None, markup: Optional[InlineKeyboardMarkup] = None) -> None:
+    cap = caption if caption is not None else _cbet_caption(room)
+    kb = markup if markup is not None else _cbet_keyboard(room["id"], room["bot_username"], len(room["players"]))
+    for cid, mid in list(room["messages"].items()):
+        await safe_edit_caption(bot, cid, mid, cap, reply_markup=kb)
+
+
+async def start_cartoon_bet(
+    target_msg: Any,
+    bot: Any,
+    chat_id: int,
+    user_id: int,
+    user_name: str,
+    is_callback: bool = False,
+) -> None:
+    bot_me = await bot.get_me()
+    bot_username = bot_me.username or ""
+    item = random.choice(CARTOON_ITEMS)
+    room_id = f"CB{random.randint(1000, 9999)}"
+    while room_id in CARTOON_BET_ROOMS:
+        room_id = f"CB{random.randint(1000, 9999)}"
+
+    room: Dict[str, Any] = {
+        "id": room_id,
+        "host": user_id,
+        "host_name": user_name,
+        "origin_chat": chat_id,
+        "item": item,
+        "players": {},
+        "messages": {},
+        "bot_username": bot_username,
+        "closed": False,
+    }
+    CARTOON_BET_ROOMS[room_id] = room
+
+    cap = _cbet_caption(room)
+    kb = _cbet_keyboard(room_id, bot_username, 0)
+    img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), item["img"])
+
+    try:
+        if os.path.exists(img_path):
+            with open(img_path, "rb") as ph:
+                sent = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=ph,
+                    caption=cap,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+        else:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        room["messages"][chat_id] = sent.message_id
+    except TelegramError as exc:
+        CARTOON_BET_ROOMS.pop(room_id, None)
+        logger.warning("start_cartoon_bet failed: %s", exc)
+
+
+async def open_cartoon_bet_room_for_user(
+    target_msg: Any,
+    bot: Any,
+    room_id: str,
+    user_id: int,
+    user_name: str,
+) -> None:
+    room = CARTOON_BET_ROOMS.get(room_id)
+    if not room or room.get("closed"):
+        await target_msg.reply_text(
+            "❌ Ye Cartoon Betting room khatam ya band ho chuka hai! Naya room shuru karne ke liye <code>/itembet</code> bhejo.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    chat_id = target_msg.chat_id
+    item = room["item"]
+    cap = _cbet_caption(room)
+    kb = _cbet_keyboard(room_id, room["bot_username"], len(room["players"]))
+    img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), item["img"])
+    try:
+        if os.path.exists(img_path):
+            with open(img_path, "rb") as ph:
+                sent = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=ph,
+                    caption=cap,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+        else:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        room["messages"][chat_id] = sent.message_id
+    except TelegramError as exc:
+        logger.warning("open_cartoon_bet_room_for_user failed: %s", exc)
+
+
+async def place_cartoon_bet_amount(
+    target_msg: Any,
+    bot: Any,
+    room_id: str,
+    user_id: int,
+    user_name: str,
+    raw_amount: Any,
+    query: Any = None,
+    is_reply_msg: bool = False,
+) -> None:
+    room = CARTOON_BET_ROOMS.get(room_id)
+    if not room or room.get("closed"):
+        if query:
+            await query.answer("Room already ended!", show_alert=True)
+        elif is_reply_msg:
+            await target_msg.reply_text("❌ Room already ended!")
+        return
+
+    async with USER_LOCKS[user_id]:
+        row = DB.get_user(user_id)
+        if not row:
+            row, _ = DB.upsert_user(user_id, None, user_name)
+        bal = int(row["coins"])
+        if raw_amount == "half":
+            wager = max(MIN_WAGER, bal // 2)
+        elif raw_amount == "max":
+            wager = bal
+        else:
+            wager = int(raw_amount)
+
+        if wager < MIN_WAGER:
+            msg_txt = f"❌ Minimum bet is {MIN_WAGER} coins!"
+            if query:
+                await query.answer(msg_txt, show_alert=True)
+            else:
+                await target_msg.reply_text(msg_txt)
+            return
+        if bal < wager or bal < MIN_WAGER:
+            msg_txt = f"❌ Insufficient wallet balance! Need {wager:,} 🪙, you have {bal:,} 🪙."
+            if query:
+                await query.answer(msg_txt, show_alert=True)
+            else:
+                await target_msg.reply_text(msg_txt)
+            return
+
+        DB.adjust_coins(user_id, -wager)
+        prev = room["players"].get(user_id)
+        if prev:
+            prev["wager"] = int(prev["wager"]) + wager
+        else:
+            room["players"][user_id] = {"name": user_name, "wager": wager}
+
+        total_user_bet = int(room["players"][user_id]["wager"])
+        if query:
+            await query.answer(f"✅ Bet placed! Your stake: {total_user_bet:,} 🪙", show_alert=False)
+        elif is_reply_msg:
+            await target_msg.reply_text(
+                f"✅ <b>{html.escape(user_name)}</b> bet <code>{wager:,}</code> 🪙 on {room['item']['emoji']} <b>{room['item']['name']}</b>! (Total stake: <code>{total_user_bet:,}</code> 🪙)",
+                parse_mode=ParseMode.HTML,
+            )
+        await _sync_cbet_room_messages(bot, room)
+
+
+async def itembet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_message or not update.effective_user or not update.effective_chat:
+        return
+    if DB.is_banned(update.effective_user.id):
+        return
+    await start_cartoon_bet(
+        update.effective_message,
+        context.bot,
+        update.effective_chat.id,
+        update.effective_user.id,
+        update.effective_user.first_name,
+    )
+
+
 # --- GROUP MULTIPLAYER 2: JACKPOT POT (/pot) ---
 
 def _pot_text(session: Dict[str, Any]) -> str:
@@ -4132,7 +4515,7 @@ def _pot_keyboard(chat_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🎰 Draw Winner Now", callback_data=f"pot:{chat_id}:draw"),
             ],
             [
-                InlineKeyboardButton("⬅️ Arcade", callback_data="menu:games"),
+                InlineKeyboardButton("❌ Cancel & Refund", callback_data=f"pot:{chat_id}:cancel"),
                 InlineKeyboardButton("🏠 Home", callback_data="menu:home"),
             ],
         ]
@@ -4214,7 +4597,7 @@ def _gdice_keyboard(chat_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🏁 Finish & Pay Winner", callback_data=f"gdice:{chat_id}:finish"),
             ],
             [
-                InlineKeyboardButton("⬅️ Arcade", callback_data="menu:games"),
+                InlineKeyboardButton("❌ Cancel & Refund", callback_data=f"gdice:{chat_id}:cancel"),
                 InlineKeyboardButton("🏠 Home", callback_data="menu:home"),
             ],
         ]
@@ -4620,7 +5003,8 @@ MCQ_QUIZ_BANK: Dict[str, List[Dict[str, Any]]] = {
 def build_categories_keyboard(user_id: int) -> InlineKeyboardMarkup:
     wager, _, label = DB.get_effective_wager(user_id)
     rows: List[List[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(f"💰 Bet: {label} ({wager:,} 🪙) — Tap to Change", callback_data="menu:bet")]
+        [InlineKeyboardButton("🎪 Cartoon Item Bet (2+ Players)", callback_data="game:itembet")],
+        [InlineKeyboardButton(f"💰 Bet: {label} ({wager:,} 🪙) — Tap to Change", callback_data="menu:bet")],
     ]
     cat_items = list(GAME_CATEGORIES.items())
     for i in range(0, len(cat_items), 2):
@@ -5057,7 +5441,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 "crash": lambda: start_crash(msg, chat_id, user_id, is_callback=True),
                 "penalty": lambda: start_penalty(msg, user_id, is_callback=True),
                 "box": lambda: start_box(msg, user_id, is_callback=True),
-                "aviator": lambda: start_aviator(
+                "itembet": lambda: start_cartoon_bet(msg, context.bot, chat_id, user_id, query.from_user.first_name, is_callback=True),
+            "aviator": lambda: start_aviator(
                     msg, chat_id, user_id, query.from_user.first_name,
                     is_group=(msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)),
                     is_callback=True,
@@ -5106,6 +5491,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"🎯 <b>Current Bet:</b> <code>{label}</code> (<code>{wager:,}</code> 🪙)\n"
             f"Tap a preset or use <code>/bet &lt;amount|half|max&gt;</code>:",
             reply_markup=build_bet_keyboard(user_id),
+        )
+        return
+
+    if data == "bet:custom":
+        _, bal, _ = DB.get_effective_wager(user_id)
+        PENDING_CUSTOM_BET[user_id] = {"mode": "global_bet", "chat_id": chat_id}
+        await query.answer("Type your custom bet number in chat!", show_alert=False)
+        await msg.reply_text(
+            f"✏️ <b>Type your Custom Bet amount</b> (e.g. <code>350</code> or <code>2500</code>):\n"
+            f"🏦 Your Wallet: <code>{bal:,}</code> 🪙  |  Type <code>cancel</code> to abort.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
@@ -5986,12 +6382,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer(f"🎟️ Joined pot with {wager:,} coins!")
                 await safe_edit_text(msg, _pot_text(session), reply_markup=_pot_keyboard(target_cid))
             return
-        if action == "draw":
-            if len(session["players"]) < 2 and user_id != session["host"]:
-                await query.answer("Wait for more players or host to draw!", show_alert=True)
+        if action == "cancel":
+            if user_id != session["host"]:
+                await query.answer("Only the host can cancel this pot!", show_alert=True)
                 return
+            async with CHAT_LOCKS[target_cid]:
+                sess = POT_SESSIONS.pop(target_cid, None)
+                if not sess:
+                    await query.answer("Already ended!", show_alert=True)
+                    return
+                for uid, p in sess["players"].items():
+                    DB.adjust_coins(uid, int(p["wager"]))
+            await query.answer("Pot cancelled & all coins refunded!", show_alert=True)
+            await safe_edit_text(msg, "❌ <b>Group Jackpot Pot cancelled.</b> All bets refunded.", reply_markup=post_game_keyboard("pot"))
+            return
+        if action == "draw":
+            if len(session["players"]) < 2:
+                await query.answer("⚠️ Kam se kam 2 players chahiye! (Or host can Cancel & Refund)", show_alert=True)
+                return
+            if user_id not in session["players"]:
+                await query.answer("Only joined players can draw!", show_alert=True)
+                return
+            async with CHAT_LOCKS[target_cid]:
+                sess = POT_SESSIONS.pop(target_cid, None)
+                if not sess:
+                    await query.answer("Pot already finished!", show_alert=True)
+                    return
             await query.answer()
-            POT_SESSIONS.pop(target_cid, None)
             players = session["players"]
             total_pot = sum(int(p["wager"]) for p in players.values())
             uids = list(players.keys())
@@ -6043,9 +6460,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer(f"🎲 You rolled a {roll}!")
                 await safe_edit_text(msg, _gdice_text(session), reply_markup=_gdice_keyboard(target_cid))
             return
+        if action == "cancel":
+            if user_id != session["host"]:
+                await query.answer("Only the host can cancel!", show_alert=True)
+                return
+            async with CHAT_LOCKS[target_cid]:
+                sess = GDICE_SESSIONS.pop(target_cid, None)
+                if not sess:
+                    await query.answer("Already ended!", show_alert=True)
+                    return
+                for uid, p in sess["players"].items():
+                    DB.adjust_coins(uid, int(p["wager"]))
+            await query.answer("Dice Royale cancelled & refunded!", show_alert=True)
+            await safe_edit_text(msg, "❌ <b>Group Dice Royale cancelled.</b> All bets refunded.", reply_markup=post_game_keyboard("gdice"))
+            return
         if action == "finish":
+            if len(session["players"]) < 2:
+                await query.answer("⚠️ Kam se kam 2 players chahiye! (Or host can Cancel & Refund)", show_alert=True)
+                return
+            if user_id not in session["players"]:
+                await query.answer("Only joined players can finish the round!", show_alert=True)
+                return
+            async with CHAT_LOCKS[target_cid]:
+                sess = GDICE_SESSIONS.pop(target_cid, None)
+                if not sess:
+                    await query.answer("Dice round already finished!", show_alert=True)
+                    return
             await query.answer()
-            GDICE_SESSIONS.pop(target_cid, None)
             players = session["players"]
             total_pot = sum(int(p["wager"]) for p in players.values())
             max_roll = max(int(p["roll"]) for p in players.values())
@@ -6073,15 +6514,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parts = data.split(":")
         target_cid = int(parts[1])
         picked = int(parts[2])
-        session = RACE_SESSIONS.get(target_cid)
-        if not session or session.get("winner") is not None:
-            await query.answer("Race already ended!", show_alert=False)
-            return
-        if picked != int(session["target"]):
-            await query.answer("❌ Wrong tile! Tap ⚡!", show_alert=False)
-            return
-        session["winner"] = user_id
-        RACE_SESSIONS.pop(target_cid, None)
+        async with CHAT_LOCKS[target_cid]:
+            session = RACE_SESSIONS.get(target_cid)
+            if not session or session.get("winner") is not None:
+                await query.answer("Race already ended!", show_alert=False)
+                return
+            if picked != int(session["target"]):
+                await query.answer("❌ Wrong tile! Tap ⚡!", show_alert=False)
+                return
+            session["winner"] = user_id
+            RACE_SESSIONS.pop(target_cid, None)
         reward = int(session["reward"])
         new_bal = DB.record_game_result(target_cid, user_id, reward, True)
         await query.answer(f"⚡ FASTEST! +{reward} coins!", show_alert=True)
@@ -6347,6 +6789,119 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
 
+    # --- MULTIPLAYER CARTOON ITEM BETTING CALLBACKS ---
+    if data.startswith("cbet:"):
+        parts = data.split(":")
+        room_id = parts[1]
+        action = parts[2]
+        room = CARTOON_BET_ROOMS.get(room_id)
+        if not room or room.get("closed"):
+            await query.answer("Ye betting round khatam ho chuka hai!", show_alert=True)
+            return
+
+        if action == "bet":
+            raw_val = parts[3]
+            await place_cartoon_bet_amount(
+                msg, context.bot, room_id, user_id, query.from_user.first_name, raw_val, query=query
+            )
+            return
+
+        if action == "custom":
+            _, bal, _ = DB.get_effective_wager(user_id)
+            PENDING_CUSTOM_BET[user_id] = {"mode": "cbet_room", "room_id": room_id, "chat_id": chat_id}
+            await query.answer("Type your custom bet amount in chat!", show_alert=False)
+            await msg.reply_text(
+                f"✏️ <b>{html.escape(query.from_user.first_name)}</b>, type your Custom Bet for "
+                f"{room['item']['emoji']} <b>{room['item']['name']}</b> (Room <code>{room_id}</code>):\n"
+                f"🏦 Wallet: <code>{bal:,}</code> 🪙  |  Type <code>cancel</code> to abort.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if action == "cancel":
+            if user_id != room["host"]:
+                await query.answer("Sirf room host cancel kar sakta hai!", show_alert=True)
+                return
+            async with CHAT_LOCKS[room["origin_chat"]]:
+                if room.get("closed"):
+                    await query.answer("Already closed!", show_alert=True)
+                    return
+                room["closed"] = True
+                CARTOON_BET_ROOMS.pop(room_id, None)
+                for uid, p in room["players"].items():
+                    DB.adjust_coins(uid, int(p["wager"]))
+            await query.answer("Room cancelled & all coins refunded!", show_alert=True)
+            end_kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🎪 New Cartoon Bet", callback_data="game:itembet"), InlineKeyboardButton("🏠 Home", callback_data="menu:home")]]
+            )
+            await _sync_cbet_room_messages(
+                context.bot,
+                room,
+                caption=f"❌ <b>Cartoon Bet Room <code>{room_id}</code> Cancelled.</b>\nAll players' coins have been refunded 100%.",
+                markup=end_kb,
+            )
+            return
+
+        if action == "draw":
+            if len(room["players"]) < 2:
+                await query.answer("⚠️ Kam se kam 2 players chahiye! Dosto ko Invite karo!", show_alert=True)
+                return
+            if user_id not in room["players"] and user_id != room["host"]:
+                await query.answer("Sirf bet lagane wale players ya host draw kar sakte hain!", show_alert=True)
+                return
+            async with CHAT_LOCKS[room["origin_chat"]]:
+                if room.get("closed"):
+                    await query.answer("Round already finished!", show_alert=True)
+                    return
+                room["closed"] = True
+                CARTOON_BET_ROOMS.pop(room_id, None)
+
+            await query.answer("🎰 Spinning Cartoon Item Pot!")
+            item = room["item"]
+            players = room["players"]
+            total_pot = sum(int(p["wager"]) for p in players.values())
+            bonus = int(total_pot * (int(item["bonus_pct"]) / 100.0))
+            grand_prize = total_pot + bonus
+            uids = list(players.keys())
+            weights = [int(players[u]["wager"]) for u in uids]
+            winner_id = random.choices(uids, weights=weights, k=1)[0]
+            winner_name = players[winner_id]["name"]
+            winner_wager = int(players[winner_id]["wager"])
+
+            for uid, p in players.items():
+                if uid == winner_id:
+                    DB.record_game_result(
+                        room["origin_chat"], uid, grand_prize, True, net_score_delta=grand_prize - winner_wager
+                    )
+                else:
+                    DB.record_game_result(
+                        room["origin_chat"], uid, 0, False, net_score_delta=-int(p["wager"])
+                    )
+
+            board = "\n".join(
+                f"{'🏆' if u == winner_id else '•'} {html.escape(p['name'])} — <code>{p['wager']:,}</code> 🪙"
+                for u, p in sorted(players.items(), key=lambda kv: kv[1]["wager"], reverse=True)
+            )
+            win_cap = (
+                f"{TypographyEngine.header('CARTOON BET WINNER!', '🏆', 'double')}\n"
+                f"🎁 <b>Item Won:</b> {item['emoji']} <b>{item['name']}</b>\n"
+                f"👑 <b>Champion:</b> <b>{html.escape(winner_name)}</b>\n"
+                f"💰 <b>Payout:</b> <code>+{grand_prize:,}</code> 🪙 (Pot <code>{total_pot:,}</code> + <code>{bonus:,}</code> Item Bonus)\n\n"
+                f"👥 <b>Players ({len(players)}):</b>\n{board}"
+            )
+            end_kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔄 Next Random Cartoon Item", callback_data="game:itembet")],
+                    [
+                        InlineKeyboardButton("🎮 All Games", callback_data="menu:games"),
+                        InlineKeyboardButton("🏠 Home", callback_data="menu:home"),
+                    ],
+                ]
+            )
+            await _sync_cbet_room_messages(context.bot, room, caption=win_cap, markup=end_kb)
+            return
+
+
 # ==============================================================================
 # GLOBAL ERROR HANDLER & STARTUP COMMAND MENU
 # ==============================================================================
@@ -6361,6 +6916,7 @@ async def post_init(application: Application) -> None:
     public_commands = [
         BotCommand("start", "Launch Arcade Vault Pro menu"),
         BotCommand("games", "Open 20+ solo & group games"),
+        BotCommand("itembet", "Multiplayer Cartoon Item Betting (2+ Players)"),
         BotCommand("aviator", "Live multiplayer Aviator flight"),
         BotCommand("pot", "Group Jackpot Pot (multiplayer)"),
         BotCommand("gdice", "Group Dice Royale (multiplayer)"),
@@ -6434,6 +6990,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("crash", crash_cmd))
     app.add_handler(CommandHandler("penalty", penalty_cmd))
     app.add_handler(CommandHandler("box", box_cmd))
+    app.add_handler(CommandHandler(["itembet", "cbet", "cartoonbet"], itembet_cmd))
     app.add_handler(CommandHandler(["aviator", "av"], aviator_cmd))
     app.add_handler(CommandHandler("pot", pot_cmd))
     app.add_handler(CommandHandler("gdice", gdice_cmd))
