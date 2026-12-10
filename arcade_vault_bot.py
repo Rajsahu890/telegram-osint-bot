@@ -5271,7 +5271,8 @@ async def drop_group_fast_math(target_msg: Any, chat_id: int, is_callback: bool 
 
 
 async def autoquiz_scheduler_loop(application: Application) -> None:
-    """Background task that periodically drops interactive quizzes into tracked groups."""
+    """AutoQuiz disabled by owner."""
+    return
     await asyncio.sleep(20)
     while True:
         try:
@@ -5764,6 +5765,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "crash": lambda: start_crash(msg, chat_id, user_id, is_callback=True),
             "penalty": lambda: start_penalty(msg, user_id, is_callback=True),
             "box": lambda: start_box(msg, user_id, is_callback=True),
+            "itembet": lambda: start_cartoon_bet(msg, context.bot, chat_id, user_id, query.from_user.first_name, is_callback=True),
             "aviator": lambda: start_aviator(
                 msg, chat_id, user_id, query.from_user.first_name,
                 is_group=(msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)),
@@ -6940,7 +6942,8 @@ async def post_init(application: Application) -> None:
         await application.bot.set_my_commands(public_commands)
     except TelegramError as exc:
         logger.warning("Could not set bot commands: %s", exc)
-    asyncio.create_task(autoquiz_scheduler_loop(application))
+    # AutoQuiz disabled by owner request
+    # asyncio.create_task(autoquiz_scheduler_loop(application))
 
 
 # ==============================================================================
